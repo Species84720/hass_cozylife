@@ -16,6 +16,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.discovery import async_load_platform
 import homeassistant.helpers.config_validation as cv
 
@@ -85,6 +86,18 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unload_ok
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: ConfigEntry, device_entry: dr.DeviceEntry
+) -> bool:
+    """Let users remove obsolete registry records for a configured entry."""
+    devices = get_devices(hass, entry)
+    if entry.entry_id not in hass.data.get(DOMAIN, {}):
+        return False
+
+    current_identifiers = {(DOMAIN, device.did or device.ip) for device in devices}
+    return current_identifiers.isdisjoint(device_entry.identifiers)
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
