@@ -11,8 +11,12 @@ from typing import Any
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from . import get_devices
+from .cozylife_device import CozyLifeDevice, CozyLifeDeviceError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,7 +30,7 @@ async def async_setup_platform(
     async_add_entities: AddEntitiesCallback,
     discovery_info: dict | None = None,
 ) -> None:
-    _setup_switches(hass, async_add_entities)
+    _setup_switches(get_devices(hass), async_add_entities)
 
 
 async def async_setup_entry(
@@ -34,7 +38,7 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    _setup_switches(hass, async_add_entities)
+    _setup_switches(get_devices(hass, entry), async_add_entities)
 
 
 def _is_switch(device) -> bool:
@@ -47,8 +51,7 @@ def _is_switch(device) -> bool:
     return True
 
 
-def _setup_switches(hass: HomeAssistant, async_add_entities: AddEntitiesCallback) -> None:
-    devices: list = hass.data.get(DOMAIN, {}).get("devices", [])
+def _setup_switches(devices: list[CozyLifeDevice], async_add_entities: AddEntitiesCallback) -> None:
     if not devices:
         _LOGGER.debug("CozyLife switch: no devices in hass.data yet")
         return
@@ -63,14 +66,15 @@ class CozyLifeSwitch(SwitchEntity):
 
     _attr_device_class = SwitchDeviceClass.OUTLET
 
-    def __init__(self, device) -> None:
+    def __init__(self, device: CozyLifeDevice) -> None:
         self._device = device
         self._device_id: str = (
             getattr(device, "did", None) or getattr(device, "ip", "unknown")
         )
         self._attr_unique_id = self._device_id
         self._attr_name = getattr(device, "dmn", None) or "CozyLife Switch"
-        self._attr_is_on: bool = False
+        self._attr_is_on: bool | None = None
+        self._attr_available = False
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -83,26 +87,22 @@ class CozyLifeSwitch(SwitchEntity):
 
     def update(self) -> None:
         try:
-            state: dict = self._device.query_cached() or {}
-            raw = state.get(_DP_SWITCH)
-            if raw is not None:
-                # Device returns 0/1 integers, not booleans
-                self._attr_is_on = bool(int(raw))
-        except Exception as exc:
-            _LOGGER.warning("CozyLife switch %s update error: %s", self._attr_unique_id, exc)
+            raw = self._device.query_cached().get(_DP_SWITCH)
+        except (CozyLifeDeviceError, OSError) as exc:
+            _LOGGER.debug("CozyLife switch %s: %s", self._attr_unique_id, exc)
+            raw = None
+        self._attr_available = raw in (0, 1)
+        self._attr_is_on = bool(raw) if self._attr_available else None
 
     def turn_on(self, **kwargs: Any) -> None:
-        try:
-            # Use integer 1, not True - device expects int
-            self._device.apply_state({_DP_SWITCH: 1})
-            self._attr_is_on = True
-        except Exception as exc:
-            _LOGGER.error("CozyLife switch %s turn_on error: %s", self._attr_unique_id, exc)
+        self._set_switch(True)
 
     def turn_off(self, **kwargs: Any) -> None:
+        self._set_switch(False)
+
+    def _set_switch(self, on: bool) -> None:
         try:
-            # Use integer 0, not False
-            self._device.apply_state({_DP_SWITCH: 0})
-            self._attr_is_on = False
-        except Exception as exc:
-            _LOGGER.error("CozyLife switch %s turn_off error: %s", self._attr_unique_id, exc)
+            self._device.apply_state({_DP_SWITCH: int(on)})
+        except (CozyLifeDeviceError, OSError) as exc:
+            raise HomeAssistantError(f"Could not control CozyLife outlet: {exc}") from exc
+        self._attr_is_on = on

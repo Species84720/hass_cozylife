@@ -1,21 +1,8 @@
-"""CozyLife energy sensor platform.
-
-Energy dpids (18/19/20) only appear in the CMD_QUERY attr response when the
-plug is actively drawing power - so we can't rely on device.dpid being
-populated with those values at setup time.
-
-Fix: create energy sensor entities for every switch-type device (anything
-without brightness dpid 4) unconditionally. update() will try to read the
-values and mark the entity unavailable if they're not in the response.
-
-dpid reference:
-  18 -> current  (raw mA,     divide by 1000 -> A)
-  19 -> power    (raw 0.1 W,  divide by 10   -> W)
-  20 -> voltage  (raw 0.1 V,  divide by 10   -> V)
-"""
+"""Current, active power, voltage, and cumulative energy from CozyLife plugs."""
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 
 from homeassistant.components.sensor import (
@@ -28,11 +15,22 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
+    UnitOfEnergy,
     UnitOfPower,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from . import get_devices
+from .cozylife_device import (
+    DP_CURRENT,
+    DP_POWER,
+    DP_TOTAL_ENERGY,
+    DP_VOLTAGE,
+    CozyLifeDevice,
+    CozyLifeDeviceError,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,7 +46,7 @@ class CozyLifeSensorDescription(SensorEntityDescription):
 SENSOR_DESCRIPTIONS: tuple[CozyLifeSensorDescription, ...] = (
     CozyLifeSensorDescription(
         key="current",
-        dpid=18,
+        dpid=DP_CURRENT,
         name="Current",
         device_class=SensorDeviceClass.CURRENT,
         state_class=SensorStateClass.MEASUREMENT,
@@ -58,23 +56,30 @@ SENSOR_DESCRIPTIONS: tuple[CozyLifeSensorDescription, ...] = (
     ),
     CozyLifeSensorDescription(
         key="power",
-        dpid=19,
+        dpid=DP_POWER,
         name="Power",
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfPower.WATT,
-        scale=0.1,
         icon="mdi:flash",
     ),
     CozyLifeSensorDescription(
         key="voltage",
-        dpid=20,
+        dpid=DP_VOLTAGE,
         name="Voltage",
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
-        scale=0.1,
         icon="mdi:sine-wave",
+    ),
+    CozyLifeSensorDescription(
+        key="total_energy",
+        dpid=DP_TOTAL_ENERGY,
+        name="Total energy",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        scale=0.001,
     ),
 )
 
@@ -85,7 +90,7 @@ async def async_setup_platform(
     async_add_entities: AddEntitiesCallback,
     discovery_info: dict | None = None,
 ) -> None:
-    _setup_sensors(hass, async_add_entities)
+    _setup_sensors(get_devices(hass), async_add_entities)
 
 
 async def async_setup_entry(
@@ -93,7 +98,7 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    _setup_sensors(hass, async_add_entities)
+    _setup_sensors(get_devices(hass, entry), async_add_entities)
 
 
 def _is_switch_device(device) -> bool:
@@ -112,8 +117,7 @@ def _is_switch_device(device) -> bool:
     return True
 
 
-def _setup_sensors(hass: HomeAssistant, async_add_entities: AddEntitiesCallback) -> None:
-    devices: list = hass.data.get(DOMAIN, {}).get("devices", [])
+def _setup_sensors(devices: list[CozyLifeDevice], async_add_entities: AddEntitiesCallback) -> None:
     if not devices:
         _LOGGER.debug("CozyLife sensor: no devices in hass.data yet")
         return
@@ -122,9 +126,9 @@ def _setup_sensors(hass: HomeAssistant, async_add_entities: AddEntitiesCallback)
     for device in devices:
         if not _is_switch_device(device):
             continue
-        # Always create all three energy sensors - update() will handle
-        # unavailability if the device doesn't support them
         for description in SENSOR_DESCRIPTIONS:
+            if description.dpid == DP_TOTAL_ENERGY and DP_TOTAL_ENERGY not in device.dpid:
+                continue
             entities.append(CozyLifeSensor(device, description))
             _LOGGER.debug(
                 "CozyLife sensor: registering %s for %s",
@@ -143,7 +147,7 @@ class CozyLifeSensor(SensorEntity):
 
     entity_description: CozyLifeSensorDescription
 
-    def __init__(self, device, description: CozyLifeSensorDescription) -> None:
+    def __init__(self, device: CozyLifeDevice, description: CozyLifeSensorDescription) -> None:
         self._device = device
         self.entity_description = description
         self._device_id: str = (
@@ -166,35 +170,18 @@ class CozyLifeSensor(SensorEntity):
     def update(self) -> None:
         """Poll state from device. Mark unavailable if dpid not in response."""
         try:
-            state: dict = self._device.query_cached() or {}
-        except Exception as exc:
-            _LOGGER.warning(
-                "CozyLife sensor %s: update error: %s", self._attr_unique_id, exc
-            )
+            state = self._device.query_cached()
+        except (CozyLifeDeviceError, OSError) as exc:
+            _LOGGER.debug("CozyLife sensor %s: %s", self._attr_unique_id, exc)
             self._attr_available = False
             return
 
-        dpid_key = str(self.entity_description.dpid)
-        raw = state.get(dpid_key)
-
-        if raw is None:
-            # dpid not in response - device may not support it or plug is idle
-            # Keep previous value but stay available so it updates when power flows
-            _LOGGER.debug(
-                "CozyLife sensor %s: dpid %s not in state %s",
-                self._attr_unique_id, dpid_key, state,
-            )
-            # Only set to None (unknown) if we've never had a value
-            if self._attr_native_value is None:
-                self._attr_available = False
-            return
-
-        self._attr_available = True
-        self._attr_native_value = round(float(raw) * self.entity_description.scale, 3)
-        _LOGGER.debug(
-            "CozyLife sensor %s: raw=%s -> %s %s",
-            self._attr_unique_id,
-            raw,
-            self._attr_native_value,
-            self.entity_description.native_unit_of_measurement,
+        raw = state.get(str(self.entity_description.dpid))
+        self._attr_available = (
+            isinstance(raw, (int, float))
+            and not isinstance(raw, bool)
+            and math.isfinite(raw)
+        )
+        self._attr_native_value = (
+            round(raw * self.entity_description.scale, 3) if self._attr_available else None
         )

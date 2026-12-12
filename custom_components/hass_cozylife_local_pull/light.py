@@ -29,6 +29,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from . import get_devices
+
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "hass_cozylife_local_pull"
@@ -51,7 +53,7 @@ async def async_setup_platform(
     async_add_entities: AddEntitiesCallback,
     discovery_info: dict | None = None,
 ) -> None:
-    _setup_lights(hass, async_add_entities)
+    _setup_lights(get_devices(hass), async_add_entities)
 
 
 async def async_setup_entry(
@@ -59,7 +61,7 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    _setup_lights(hass, async_add_entities)
+    _setup_lights(get_devices(hass, entry), async_add_entities)
 
 
 def _is_light(device) -> bool:
@@ -70,8 +72,7 @@ def _is_light(device) -> bool:
     return any(k in dmn for k in ("light", "bulb", "lamp", "strip", "led"))
 
 
-def _setup_lights(hass: HomeAssistant, async_add_entities: AddEntitiesCallback) -> None:
-    devices: list = hass.data.get(DOMAIN, {}).get("devices", [])
+def _setup_lights(devices: list, async_add_entities: AddEntitiesCallback) -> None:
     if not devices:
         _LOGGER.debug("CozyLife light: no devices in hass.data yet")
         return

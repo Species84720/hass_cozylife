@@ -55,7 +55,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         return True
 
     conf = config[DOMAIN]
-    await _async_build_devices(hass, conf.get(CONF_IPS, []), conf.get(CONF_LANG, "en"))
+    hass.data.setdefault(DOMAIN, {})[None] = await _async_build_devices(
+        hass, conf.get(CONF_IPS, [])
+    )
 
     for platform in PLATFORMS:
         hass.async_create_task(
@@ -70,18 +72,8 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up CozyLife from a UI config entry."""
-    lang: str = entry.data.get(CONF_LANG, "en")
-    ip_list: list[str] = entry.data.get(CONF_IPS, [])
-
-    _LOGGER.info("CozyLife: setting up entry - lang=%s, ips=%s", lang, ip_list)
-
-    await _async_build_devices(hass, ip_list, lang)
-
-    _LOGGER.info(
-        "CozyLife: %d device(s) ready, forwarding to platforms",
-        len(hass.data[DOMAIN]["devices"]),
-    )
-
+    devices = await _async_build_devices(hass, entry.data.get(CONF_IPS, []))
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = devices
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
@@ -91,7 +83,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload all platforms and clean up."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data.pop(DOMAIN, None)
+        hass.data[DOMAIN].pop(entry.entry_id, None)
     return unload_ok
 
 
@@ -104,43 +96,22 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 # Device initialisation
 # ---------------------------------------------------------------------------
 
-async def _async_build_devices(
-    hass: HomeAssistant, ip_list: list[str], lang: str
-) -> None:
-    """Connect to each IP, create CozyLifeDevice objects, store in hass.data.
+def get_devices(hass: HomeAssistant, entry: ConfigEntry | None = None) -> list:
+    """Return the devices that belong to this config entry or the YAML setup."""
+    entry_id = entry.entry_id if entry is not None else None
+    return hass.data.get(DOMAIN, {}).get(entry_id, [])
 
-    All blocking TCP work runs in the executor. Devices that fail to respond
-    are still added to the list so they recover when they come back online.
-    """
-    from .cozylife_device import CozyLifeDevice
 
-    hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][CONF_LANG] = lang
-    hass.data[DOMAIN][CONF_IPS] = ip_list
-    hass.data[DOMAIN]["devices"] = []
+async def _async_build_devices(hass: HomeAssistant, ip_list: list[str]) -> list:
+    """Create the configured devices, including devices that are offline."""
+    from .cozylife_device import CozyLifeDevice, CozyLifeDeviceError
 
-    if not ip_list:
-        _LOGGER.warning(
-            "CozyLife: no IP addresses configured. "
-            "Go to Settings -> Devices & Services -> CozyLife -> Configure to add IPs."
-        )
-        return
-
-    async def _init_one(ip: str) -> None:
+    async def _init_one(ip: str) -> CozyLifeDevice:
         device = CozyLifeDevice(ip)
         try:
             await hass.async_add_executor_job(device.query)
-            _LOGGER.info(
-                "CozyLife: connected %s  did=%s  dmn=%s  dpid=%s",
-                ip, device.did or "?", device.dmn or "?", device.dpid or "?",
-            )
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning(
-                "CozyLife: could not reach %s (%s) - adding anyway, will retry on update",
-                ip, exc,
-            )
-        # Always append so the entity is registered and shows unavailable
-        # rather than silently missing from the UI
-        hass.data[DOMAIN]["devices"].append(device)
+        except (CozyLifeDeviceError, OSError) as exc:
+            _LOGGER.warning("CozyLife: could not reach %s (%s)", ip, exc)
+        return device
 
-    await asyncio.gather(*[_init_one(ip) for ip in ip_list])
+    return await asyncio.gather(*(_init_one(ip) for ip in dict.fromkeys(ip_list)))
